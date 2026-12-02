@@ -2602,6 +2602,9 @@ async function unwrapDek(wrapper, credential) {
 /* ---------- vault blob ---------- */
 
 async function createVaultBlob(data, rawDek, wrappers) {
+  // A vault with no door can never be opened again. Refuse to write one,
+  // whatever state the caller is in (code review, 13 Nov 2026).
+  if (!rawDek || !Array.isArray(wrappers) || !wrappers.length) throw new Error('vault_no_wrappers');
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await vDekKey(rawDek);
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, vEnc.encode(JSON.stringify(data)));
@@ -3333,6 +3336,19 @@ function passkeyCancelled(e) {
    timer, documents, backup, security, feedback, export, terms, refer. (Checked by .claude/test-changelog.js.) */
 const CHANGELOG = [
   {
+    version: '1.45.9.0', date: '2026-12-02', items: [
+      { title: 'Imported past invoices keep the total you checked', important: true,
+        text: 'Past invoices imported from PDF or a spreadsheet are now saved at exactly the total you saw before importing. Until now they could be saved at the subtotal instead, or wrongly when amounts were written like 10000,50. The PDF review has a new “Incl. VAT” tick. If you imported past invoices before this update, compare a few against the originals, and delete and re-import any that are out.',
+        link: { label: 'Open Documents', to: 'documents' } },
+      { title: 'A number is never used twice',
+        text: 'If you set “Next invoice number” back to fill a gap, Simpl now uses that number and then skips any already taken, instead of repeating one. Duplicating a credit note gives it the next credit note number, and a duplicated part invoice starts as its own job.' },
+      { title: 'Part invoice percentage on a copied invoice',
+        text: 'If you duplicated a part invoice, the copy stayed linked to the original job, so choosing a percentage on it (Custom included) could snap straight back to Full. The invoice now explains this under the part-invoice buttons, with a “This is a different job” button that separates it so you can choose any percentage. New duplicates start as their own job.' },
+      { title: 'Simpl says so when it can’t save',
+        text: 'If a change can’t be saved (Simpl open in a second window, or the browser refusing to store it), the editor now shows “Not saved” and stays open instead of saying “Saved”. The second-window notice stays on screen until you reload.' },
+    ],
+  },
+  {
     version: '1.45.8.0', date: '2026-10-30', items: [
       { title: 'Invoice numbers stay in sequence',
         text: 'Switching a saved invoice to a quote or credit note, or deleting your newest invoice, no longer leaves a number unused: the next invoice takes it. Deleting an invoice that has been sent or paid now asks first, since its number will be missing from your records. And if Simpl is open in two windows or tabs, one can no longer save over the other: the out-of-date window asks you to reload.',
@@ -3779,7 +3795,7 @@ const FNB_ACCOUNT_REF = ''; // optionally set per-user later
 
 
 const STORAGE_KEY = 'seed-encrypted-v1';
-const APP_VERSION = '1.45.8.0';       // MAJOR.MINOR.PATCH.BUILD — build=tiny tweak, patch=small feature, minor=notable feature, major=big/breaking. Bump version.json to match.
+const APP_VERSION = '1.45.9.0';       // MAJOR.MINOR.PATCH.BUILD — build=tiny tweak, patch=small feature, minor=notable feature, major=big/breaking. Bump version.json to match.
 const VERSION_URL = './version.json'; // checked on load to notify of updates
 
 /* ============================================================
@@ -3844,7 +3860,16 @@ function b64ToBuf(b64) {
    ============================================================ */
 const IDB_NAME = 'seed-vault-db';
 const IDB_STORE = 'kv';
-let vaultBackend = 'localStorage'; // set to 'idb' by initVaultStorage() when available
+/* 'pending' until initVaultStorage() has decided ('idb' | 'localStorage' |
+   'unreadable'). Until then nothing may be read or written: the lock form is
+   on screen from the first paint, and with a default of 'localStorage' a
+   password typed while IndexedDB was slow to answer could open a stale
+   localStorage copy and save it over the real vault, or create an empty one
+   (code review, 13 Nov 2026). */
+let vaultBackend = 'pending';
+// A localStorage copy of the vault may exist (the pre-IndexedDB copy, or a
+// save that fell back). Cleared once a later save has reached IndexedDB.
+let lsVaultCopyMayExist = true;
 
 /* Every IndexedDB request has a time limit. Safari's and Chrome's IndexedDB can
    fail by never answering — typically after a device sleeps — and without a
@@ -3867,12 +3892,24 @@ function idbOpen() {
     req.onblocked = () => finish(reject, new Error('idb blocked'));
   });
 }
+// Done when the TRANSACTION commits, not when the request succeeds: a put can
+// succeed and its commit still abort (disk full), which would otherwise be
+// reported as a save that happened.
 function idbReq(db, mode, op) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('idb_timeout')), IDB_TIMEOUT_MS);
-    const rq = op(db.transaction(IDB_STORE, mode).objectStore(IDB_STORE));
-    rq.onsuccess = () => { clearTimeout(timer); resolve(rq.result); };
-    rq.onerror = () => { clearTimeout(timer); reject(rq.error); };
+    let settled = false;
+    const finish = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); fn(v); } };
+    const timer = setTimeout(() => finish(reject, new Error('idb_timeout')), IDB_TIMEOUT_MS);
+    try {
+      const tx = db.transaction(IDB_STORE, mode);
+      const rq = op(tx.objectStore(IDB_STORE));
+      let result;
+      rq.onsuccess = () => { result = rq.result; };
+      rq.onerror = () => finish(reject, rq.error || new Error('idb request failed'));
+      tx.oncomplete = () => finish(resolve, result);
+      tx.onabort = () => finish(reject, tx.error || new Error('idb transaction aborted'));
+      tx.onerror = () => finish(reject, tx.error || new Error('idb transaction failed'));
+    } catch (e) { finish(reject, e); }
   });
 }
 async function idbGet(key) { const db = await idbOpen(); try { return await idbReq(db, 'readonly', (s) => s.get(key)); } finally { db.close(); } }
@@ -3896,7 +3933,7 @@ async function sha256Hex(str) {
 }
 
 async function initVaultStorage() {
-  if (!window.indexedDB) return; // stays on localStorage
+  if (!window.indexedDB) { vaultBackend = 'localStorage'; return; }
   // A failed open is often transient; one retry before deciding anything.
   for (let attempt = 0; attempt < 2; attempt++) {
     try { await prepareIdbVault(); vaultBackend = 'idb'; return; }
@@ -3937,6 +3974,7 @@ async function prepareIdbVault() {
 // Throws 'vault_unreadable' rather than returning null when the vault exists
 // but cannot be read — null must only ever mean "this device has no vault".
 async function vaultGet() {
+  if (vaultBackend === 'pending') throw new Error('vault_not_ready');
   if (vaultBackend === 'unreadable') throw new Error('vault_unreadable');
   if (vaultBackend === 'idb') {
     try { const v = await idbGet('vault'); if (v != null) return v; }
@@ -3948,11 +3986,26 @@ async function vaultGet() {
 // Returns where the blob landed ('idb' | 'localStorage'); may throw QuotaExceeded
 // from the localStorage path — callers surface that loudly.
 async function vaultSet(blob) {
+  if (vaultBackend === 'pending') throw new Error('vault_not_ready');
   if (vaultBackend === 'unreadable') throw new Error('vault_unreadable');   // never write over a vault we cannot see
   if (vaultBackend === 'idb') {
-    try { await idbSet('vault', blob); markVaultInIdb(); return 'idb'; } catch (e) { /* fall through */ }
+    try {
+      await idbSet('vault', blob);
+      markVaultInIdb();
+      /* IndexedDB now holds the newest vault, so any localStorage copy is
+         older and must go. Left behind, a copy from one failed save (the hang
+         after a device sleeps) differs from the migration snapshot, and the
+         next start would "promote" it over everything saved since: the vault
+         rolled back, silently, and the old copy uploaded as the latest backup
+         (code review, 13 Nov 2026). */
+      if (lsVaultCopyMayExist) {
+        try { localStorage.removeItem(STORAGE_KEY); lsVaultCopyMayExist = false; } catch (e) { /* tried again on the next save */ }
+      }
+      return 'idb';
+    } catch (e) { /* fall through */ }
   }
   localStorage.setItem(STORAGE_KEY, blob);
+  lsVaultCopyMayExist = true;
   return 'localStorage';
 }
 
@@ -3988,10 +4041,21 @@ function setPwdHint(v) { try { v ? localStorage.setItem(PWD_HINT_STORE, v) : loc
 
 /* Make sure we have a DEK + password wrapper. Called before any save: this is
    what upgrades a legacy v2 vault (and initialises a brand-new one) to v3. */
+/* The key and its first door are set together, once: assigning the key before
+   the (slow) door was derived left a moment in which a second save saw a key,
+   skipped this, and wrote a vault with no door at all. */
+let dekInFlight = null;
 async function ensureDek() {
   if (currentDek) return;
-  currentDek = vNewDekBytes();
-  currentWrappers = [await wrapDek('password', currentPassword, currentDek)];
+  if (!dekInFlight) {
+    dekInFlight = (async () => {
+      const dek = vNewDekBytes();
+      const door = await wrapDek('password', currentPassword, dek);
+      currentWrappers = [door];
+      currentDek = dek;
+    })().finally(() => { dekInFlight = null; });
+  }
+  await dekInFlight;
 }
 function hasRecoveryWrapper() {
   return (currentWrappers || []).some((w) => w.type === 'recovery');
@@ -4532,29 +4596,65 @@ let staleWindow = false;
 function announceVaultWrite(fp) {
   try { localStorage.setItem(VAULT_WRITE_KEY, JSON.stringify({ win: WINDOW_ID, at: Date.now(), fp })); } catch (e) {}
 }
+/* The vault's doors (password, recovery phrase, passkeys) as one short value,
+   whatever order they or their fields are held in. A change of password or a
+   new recovery phrase changes no record, so on the data alone a second window
+   looked up to date and its next save put the old doors back (the user left
+   holding 12 words that open nothing), and the server never got a copy the
+   new password opens (code review, 13 Nov 2026). */
+function wrappersDigest(ws) {
+  const one = (w) => JSON.stringify(Object.keys(w || {}).sort().map((k) => [k, w[k]]));
+  return fnv1a((ws || []).map(one).sort().join('|'));
+}
+// What a saved vault is: its data and its doors. Used to tell other windows
+// what was saved, and to decide whether the server has this copy already.
+function vaultFingerprint() {
+  return cloudFingerprint(state) + '/' + wrappersDigest(currentWrappers);
+}
 window.addEventListener('storage', (e) => {
   if (e.key !== VAULT_WRITE_KEY || !e.newValue || staleWindow || !vaultUnlocked()) return;
   let w = null;
   try { w = JSON.parse(e.newValue); } catch (err) { return; }
   if (!w || w.win === WINDOW_ID) return;
   // The other window saved exactly what this one holds: nothing is out of date.
-  try { if (w.fp && w.fp === cloudFingerprint(state)) return; } catch (err) {}
+  try { if (w.fp && w.fp === vaultFingerprint()) return; } catch (err) {}
   staleWindow = true;
   try { clearTimeout(cloudTimer); cloudTimer = null; } catch (err) {}
   showStaleWindowNotice();
 });
+/* Not an ordinary dialog: it sits outside #modal-host, so Escape, the backdrop
+   and the next closeModal() can't remove it, and everything behind it is
+   switched off. The first version was a normal dialog — the action that
+   triggered it closed it again and then said "Saved" (code review, 13 Nov
+   2026). The only way on is Reload. */
 function showStaleWindowNotice() {
-  showModal(`<div class="modal-overlay" id="modal-overlay"><div class="modal" style="max-width:460px;">
-    <div class="modal-head"><div class="ttl">Simpl is open in another window</div></div>
-    <div class="modal-body"><div class="text-sm text-mid" style="line-height:1.6;">Changes were just saved in another Simpl window or tab. So that nothing gets overwritten, this one has stopped saving. Reload it to carry on with the latest, or close it and use the other one.</div></div>
-    <div class="modal-foot"><button class="btn btn-primary" id="stale-reload">Reload</button></div></div></div>`);
+  if (document.getElementById('stale-host')) return;
+  const host = document.createElement('div');
+  host.id = 'stale-host';
+  host.setAttribute('role', 'alertdialog');
+  host.setAttribute('aria-modal', 'true');
+  host.setAttribute('aria-labelledby', 'stale-ttl');
+  host.innerHTML = `<div class="modal-overlay" style="z-index:2000;"><div class="modal" style="max-width:460px;">
+    <div class="modal-head"><div class="ttl" id="stale-ttl">Simpl is open in another window</div></div>
+    <div class="modal-body"><div class="text-sm text-mid" style="line-height:1.6;">Changes were saved in another Simpl window or tab, so this one has stopped saving: otherwise it would overwrite them. <strong>Anything you changed here after that was not saved.</strong> Reload to carry on with the latest, or close this window and use the other one.</div></div>
+    <div class="modal-foot"><button class="btn btn-primary" id="stale-reload">Reload</button></div></div></div>`;
+  document.body.appendChild(host);
+  ['app', 'modal-host', 'toast-host'].forEach((id) => { const el = document.getElementById(id); if (el) el.inert = true; });
   const r = document.getElementById('stale-reload');
-  if (r) r.addEventListener('click', () => location.reload());
+  r.addEventListener('click', () => location.reload());
+  try { r.focus(); } catch (e) { /* focus is a nicety */ }
 }
 
+// When a save was refused or failed. The confirmations that follow a save
+// ("Saved", "Time added") are not shown just after one that didn't happen.
+let saveRefusedAt = 0;
+
+/* Returns true only when the vault was written. false = nothing was saved
+   (locked, another window is newer, or storage refused): the caller has
+   already been told on screen, and must not carry on as if it had. */
 async function saveState() {
-  if (!vaultUnlocked()) return;
-  if (staleWindow) { showStaleWindowNotice(); return; }   // never write an out-of-date copy
+  if (!vaultUnlocked()) return false;
+  if (staleWindow) { showStaleWindowNotice(); saveRefusedAt = Date.now(); return false; }   // never write an out-of-date copy
   applyAutoOverdue(state);
   // Change tracking runs after auto-overdue (so status flips are stamped) and
   // is fenced: a tracker bug must never be able to block a save.
@@ -4568,18 +4668,25 @@ async function saveState() {
   // Taken before encrypting: the blob holds this state or a later one, never an
   // earlier one, so a backup can be repeated but never wrongly skipped.
   const enrolled = cloudEnrolled();
-  const fp = enrolled ? cloudFingerprint(state) : null;
+  // Data and doors together: a new password or recovery phrase is a change the
+  // other windows and the server must hear about, though no record moved.
+  const fp = vaultFingerprint();
   const counts = enrolled ? cloudCounts(state) : null;
   const blob = await createVaultBlob(state, currentDek, currentWrappers);
   let where;
   try {
     where = await vaultSet(blob);
   } catch (e) {
-    // QuotaExceeded — the save DID NOT happen. Say so loudly.
-    alert('Could not save — this browser\'s storage for the app is full, so your latest change was NOT saved.\n\nFree up space by deleting old imported statements (Reconcile → imported statements), then try again. Download a backup first to be safe.');
-    return;
+    // The save DID NOT happen. Say so loudly, and say which kind of failure.
+    noteQuietError('save', e);
+    const full = e && (e.name === 'QuotaExceededError' || /quota/i.test(String(e.message)));
+    alert(full
+      ? 'Could not save — this browser\'s storage for the app is full, so your latest change was NOT saved.\n\nFree up space by deleting old imported statements (Reconcile → imported statements), then try again. Download a backup first to be safe.'
+      : 'Could not save — this browser wouldn\'t store your latest change, so it was NOT saved.\n\nYour earlier work is safe. Close Simpl completely and open it again, then redo the last change.');
+    saveRefusedAt = Date.now();
+    return false;
   }
-  try { announceVaultWrite(fp || cloudFingerprint(state)); } catch (e) {}
+  try { announceVaultWrite(fp); } catch (e) {}
   try { scheduleCloudBackup(blob, fp, counts); } catch (e) { noteQuietError('backup scheduling', e); }
   // The ~5 MB wall only exists on the localStorage fallback path; IndexedDB
   // is effectively unlimited.
@@ -4587,6 +4694,7 @@ async function saveState() {
     quotaWarned = true;
     toast(`Heads-up: your vault is ~${(blob.length / 1024 / 1024).toFixed(1)} MB and browser storage tops out around 5 MB. Deleting old imported statements keeps things safe.`, 8000);
   }
+  return true;
 }
 
 function applyAutoOverdue(s) {
@@ -4728,9 +4836,85 @@ function csvCell(v) {
   if (/^[=+\-@\t\r]/.test(s) && !/^-\d+(\.\d+)?$/.test(s)) s = "'" + s;
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
+/* A currency code from a file or an old record: three letters, or a word people
+   write instead ("Rand", "$"). '' when it is neither. Imported cells used to
+   be stored as typed, so "Rand" became a foreign currency called RAND, and
+   anything at all in that cell was later drawn on screen as HTML (code review,
+   13 Nov 2026). */
+const CCY_WORDS = { R: 'ZAR', RAND: 'ZAR', RANDS: 'ZAR', $: 'USD', US$: 'USD', DOLLAR: 'USD', DOLLARS: 'USD',
+  '€': 'EUR', EURO: 'EUR', EUROS: 'EUR', '£': 'GBP', POUND: 'GBP', POUNDS: 'GBP', STERLING: 'GBP' };
+function cleanCcy(v) {
+  const t = String(v == null ? '' : v).trim().toUpperCase();
+  if (/^[A-Z]{3}$/.test(t)) return t;
+  return Object.prototype.hasOwnProperty.call(CCY_WORDS, t) ? CCY_WORDS[t] : '';
+}
+// What is printed before an amount. Letters only, whatever the record holds:
+// money is drawn into pages, PDFs and exports, and none of them should ever
+// carry markup from a data field.
+function ccySymbol(currency) {
+  return SYM[currency] || String(currency || '').replace(/[^A-Za-z]/g, '').slice(0, 4).toUpperCase() + ' ';
+}
+/* An amount as people type it in a spreadsheet, in either convention:
+   "10,000.50", "10.000,50", "10 000,50", "10000,5", "R 1 250.00", "(200)".
+   Returns null when it isn't a number. Stripping every comma, as the invoice
+   import did, read "10000,50" as 1,000,050. */
+function parseAmountCell(v) {
+  let t = String(v == null ? '' : v).trim();
+  if (!t) return null;
+  const neg = /^\(.*\)$/.test(t) || /^[^\d]*-/.test(t);
+  t = t.replace(/[^\d.,]/g, '');
+  if (!/\d/.test(t)) return null;
+  const lastComma = t.lastIndexOf(','), lastDot = t.lastIndexOf('.');
+  let dec = '';
+  if (lastComma >= 0 && lastDot >= 0) dec = lastComma > lastDot ? ',' : '.';
+  else if (lastComma >= 0) dec = /^\d{1,3}(,\d{3})+$/.test(t) ? '' : ',';          // 1,234 / 12,345,678 are grouping
+  else if (lastDot >= 0) dec = /^\d{1,3}(\.\d{3}){2,}$/.test(t) ? '' : '.';        // 1.234.567 is grouping
+  if (dec && t.split(dec).length > 2) return null;                                  // two decimal marks: not a number
+  // Everything that isn't the decimal mark is grouping.
+  t = dec === ',' ? t.replace(/\./g, '').replace(',', '.') : dec === '.' ? t.replace(/,/g, '') : t.replace(/[.,]/g, '');
+  const n = Number(t);
+  return Number.isFinite(n) ? (neg ? -n : n) : null;
+}
+/* The line(s) that make an imported invoice come to exactly the total the user
+   saw. `total` includes VAT when ratePct > 0. Working back from a VAT-inclusive
+   total, one in eight whole-rand totals can't be reached by any ex-VAT price
+   (1,000.00 at 15% is 869.57 + 130.44 = 1,000.01), so those get a second,
+   VAT-free "Rounding" line of a cent. */
+function linesForTotal(total, ratePct, desc) {
+  const want = round2(total);
+  const rate = Number(ratePct) > 0 ? Number(ratePct) / 100 : 0;
+  const label = desc || 'Services';
+  if (!rate) return [{ desc: label, qty: 1, price: want, vat: false }];
+  const gross = (p) => round2(p + round2(p * rate));
+  const base = round2(want / (1 + rate));
+  for (const step of [0, 0.01, -0.01, 0.02, -0.02]) {
+    const p = round2(base + step);
+    if (gross(p) === want) return [{ desc: label, qty: 1, price: p, vat: true }];
+  }
+  return [{ desc: label, qty: 1, price: base, vat: true },
+    { desc: 'Rounding', qty: 1, price: round2(want - gross(base)), vat: false }];
+}
+function isRealDate(iso) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso || ''))) return false;
+  const d = new Date(iso + 'T00:00:00Z');
+  return !isNaN(d) && d.toISOString().slice(0, 10) === iso;
+}
+/* Whether a file writes dates day-first or month-first, decided once from all
+   of its dates: one "25/03/2026" settles every "04/03/2026" in the same file.
+   Row by row, a US file came in with days and months mixed. */
+function dateOrderOf(cells) {
+  let dmy = 0, mdy = 0;
+  for (const c of cells) {
+    const m = String(c == null ? '' : c).trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})/);
+    if (!m) continue;
+    if (+m[1] > 12 && +m[2] <= 12) dmy++;
+    else if (+m[2] > 12 && +m[1] <= 12) mdy++;
+  }
+  return mdy > dmy ? 'mdy' : 'dmy';
+}
 function fmtMoney(n, currency) {
   const num = Number(n) || 0;
-  const sym = SYM[currency] || currency + ' ';
+  const sym = ccySymbol(currency);
   // 1,234.56 — comma thousands, point before cents
   return sym + num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
@@ -4739,7 +4923,7 @@ function fmtMoney(n, currency) {
 // line said "R" to every business, whatever its currency.)
 function fmtMoneyShort(n, currency) {
   const ccy = currency || baseCcy();
-  const sym = SYM[ccy] || ccy + ' ';
+  const sym = ccySymbol(ccy);
   const v = Number(n) || 0;
   if (Math.abs(v) >= 1e6) return sym + (v / 1e6).toFixed(1) + 'm';
   if (Math.abs(v) >= 1e3) return sym + Math.round(v / 1e3) + 'k';
@@ -4748,7 +4932,7 @@ function fmtMoneyShort(n, currency) {
 // Whole units with grouping, for tooltips: R12,345 / $12,345.
 function fmtMoneyWhole(n, currency) {
   const ccy = currency || baseCcy();
-  return (SYM[ccy] || ccy + ' ') + Math.round(Number(n) || 0).toLocaleString('en-US');
+  return ccySymbol(ccy) + Math.round(Number(n) || 0).toLocaleString('en-US');
 }
 // Who VAT is paid to. Simpl has no country setting; a business keeping its
 // books in rand is South African, so SARS. Anyone else gets neutral wording.
@@ -4809,6 +4993,49 @@ function releaseDocNumber(type, number) {
 function claimDocNumber(type, number) {
   const k = NEXT_KEY[type];
   if (k && !(Number(state.settings[k]) > Number(number))) state.settings[k] = Number(number) + 1;
+}
+/* The number the next new document of this type gets: the counter, or the
+   first number after it that no document of the type holds. The counter alone
+   was trusted everywhere, so lowering "Next invoice number" to fill a gap
+   (1074) gave 1074 and then a SECOND 1075; so did anything that left the
+   counter behind (code review, 13 Nov 2026). `exceptId` = the document being
+   renumbered, whose own number doesn't count as taken. */
+function peekDocNumber(type, exceptId) {
+  const k = NEXT_KEY[type] || 'nextQt';
+  const used = new Set(state.documents.filter((x) => x.type === type && x.id !== exceptId).map((x) => Number(x.number)));
+  let n = Math.max(1, Math.floor(Number(state.settings[k]) || 1));
+  while (used.has(n)) n++;
+  return n;
+}
+// Take it: every path that creates a numbered document goes through here.
+function takeDocNumber(type) {
+  const n = peekDocNumber(type);
+  claimDocNumber(type, n);
+  return n;
+}
+function docNumberTaken(d) {
+  return state.documents.some((x) => x.type === d.type && x.id !== d.id && Number(x.number) === Number(d.number));
+}
+/* The other invoices billing the same job as this one, and the note under the
+   part-invoice buttons. An invoice can sit in a job it doesn't belong to: until
+   v1.45.9 Duplicate kept the copy in the original's job, so the copy had
+   little or nothing "left to invoice" and every percentage chosen on it, the
+   Custom box included, snapped back with a two-second message (a user, 2 Dec
+   2026: "not able to set a custom %"). So the note names the other invoices,
+   says plainly when they leave no room, and always offers the way out. */
+function billingGroupOthers(d) {
+  return billingGroupMembers(d).filter((m) => m.id !== d.id);
+}
+function billingGroupNoteHtml(d) {
+  const others = d.billingGroupId ? billingGroupOthers(d) : [];
+  if (!others.length) return '';
+  const names = others.map((m) => `${docNumber(m)} (${portionPctOf(m)}%)`).join(', ');
+  const room = depositRoom(d);
+  const out = `<button type="button" class="btn btn-sm" id="ed-leave-group" style="margin-top:8px;">This is a different job</button>`;
+  if (room <= 0) {
+    return `<div class="phrase-warn" style="margin:10px 0 0;">This invoice is linked to the same job as ${escapeHtml(names)}, which already ${others.length === 1 ? 'bills' : 'bill'} all of it, so no percentage can be set here. If this invoice is for a different job (a copy of an earlier invoice, for example), separate it and choose any percentage.<br>${out}</div>`;
+  }
+  return `<div class="text-sm text-muted" style="margin-top:8px;">Same job as ${escapeHtml(names)}: this invoice can bill up to ${room}% of it${groupRemainingPct(d) > 0 ? `, and ${groupRemainingPct(d)}% is still to invoice` : ' (the job is then fully invoiced)'}. <span style="white-space:nowrap;">Not the same job?</span><br>${out}</div>`;
 }
 function depositIsCustom(d) {
   return depositCustomFor === d.id || (Number(d.depositPct) > 0 && !DEPOSIT_PRESETS.includes(Number(d.depositPct)));
@@ -4946,6 +5173,8 @@ const ICONS = {
 };
 
 function toast(msg, ms = 2200) {
+  // Straight after a save that didn't happen, "Saved" would be a lie.
+  if (Date.now() - saveRefusedAt < 1200) return;
   const host = document.getElementById('toast-host');
   const el = document.createElement('div');
   el.className = 'toast';
@@ -5494,6 +5723,13 @@ function migrateState() {
       if (d.type !== 'invoice' || d.status === 'draft' || INVOICE_ISSUED.includes(d.status)) continue;
       d.status = normaliseInvoiceStatus(d.status) || 'sent';
       if (d.status === 'paid' && !d.paidDate) d.paidDate = d.date;
+    }
+    // Currency cells imported as typed before 13 Nov 2026 ("Rand", or worse).
+    const home = cleanCcy(ent.baseCurrency) || 'ZAR';
+    for (const list of [ent.documents, ent.expenses, ent.clients]) {
+      for (const r of list || []) {
+        if (r && r.currency && !/^[A-Z]{3}$/.test(r.currency)) r.currency = cleanCcy(r.currency) || home;
+      }
     }
   }
   state.version = 6;
@@ -7712,6 +7948,7 @@ function taskDatalist(projectId) {
 
 /* ---- start / stop ---- */
 async function startTimer({ clientId, projectId, taskId, description }) {
+  if (!ensureCanCreate()) return;   // every way of starting one, Resume included
   if (state.runningTimer) await stopTimer();
   state.runningTimer = { clientId: clientId || null, projectId: projectId || null, taskId: taskId || null, description: description || '', startedAt: new Date().toISOString() };
   await saveState();
@@ -8368,11 +8605,15 @@ function openBillTimeModal(clientId) {
   const goBtn = document.getElementById('bt-go');
   targetEl.addEventListener('change', () => { goBtn.textContent = targetEl.value === 'new' ? 'Create invoice' : 'Add to draft'; });
   goBtn.addEventListener('click', async () => {
-    await billTime(clientId, entries, targetEl.value, detailEl.value);
+    if (goBtn.disabled) return;   // a double-click made two invoices, or doubled the lines on a draft
+    goBtn.disabled = true;
+    try { await billTime(clientId, entries, targetEl.value, detailEl.value); } finally { goBtn.disabled = false; }
   });
 }
 
 async function billTime(clientId, entries, target, detail) {
+  // A new invoice is a new document: the same two gates as "+ New invoice".
+  if ((!target || target === 'new') && (!ensureCanCreate() || !requireCompanyDetails('create an invoice'))) return;
   const { lines, entryIds } = buildTimeLines(entries, detail || billDetailPref());
   let docId;
   if (target && target !== 'new') {
@@ -8387,7 +8628,7 @@ async function billTime(clientId, entries, target, detail) {
     const projectIds = [...new Set(entries.map((e) => e.projectId || ''))];
     const oneProject = projectIds.length === 1 && projectIds[0] ? projectIds[0] : null;
     const doc = {
-      id: uid('d-'), type: 'invoice', number: state.settings.nextInv,
+      id: uid('d-'), type: 'invoice', number: takeDocNumber('invoice'),
       clientId, currency: baseCcy(),
       bankId: (state.settings.banking.find((b) => b.currency === baseCcy()) || state.settings.banking[0] || { id: 'sa' }).id,
       date: today, dueDate: addDays(today, paymentDaysFor(clientId)), expiry: null,
@@ -8396,7 +8637,6 @@ async function billTime(clientId, entries, target, detail) {
       status: 'draft', paidDate: null, sourceQuoteId: null,
     };
     state.documents.push(doc);
-    state.settings.nextInv = state.settings.nextInv + 1;
     docId = doc.id;
   }
   // Stamp entries as billed.
@@ -9478,7 +9718,7 @@ function parseWithProfile(rows, fileName, profile) {
     const balance = f.balance != null ? num(row[f.balance]) : 0;
     const description = (f.description != null ? row[f.description] : '').toString().trim();
     const reference = (f.reference != null ? row[f.reference] : '').toString().trim();
-    const currency = (f.currency != null ? (row[f.currency] || '') : profile.currency || '').toString().trim().toUpperCase();
+    const currency = cleanCcy(f.currency != null ? (row[f.currency] || '') : profile.currency || '');
     const txIdRaw = (f.id != null ? row[f.id] : '').toString().trim();
     const sig = `${date}_${amount.toFixed(2)}_${balance.toFixed(2)}`;
     const id = txIdRaw || `${(profile.name || 'profile').replace(/[^a-z0-9]/gi, '').toLowerCase()}-${sig.replace(/[^a-z0-9]/gi, '')}`;
@@ -9623,7 +9863,7 @@ function parseWiseBalanceCsv(rows, fileName) {
       id: txId,
       date: parseDateFlexible(row[cols.date]),
       amount,
-      currency: cols.currency >= 0 ? (row[cols.currency] || '').trim().toUpperCase() : '',
+      currency: cols.currency >= 0 ? cleanCcy(row[cols.currency]) : '',
       description: cols.description >= 0 ? row[cols.description] : '',
       reference: cols.reference >= 0 ? row[cols.reference] : '',
       payeeAccount: cols.payeeAccount >= 0 ? row[cols.payeeAccount] : '',
@@ -9685,13 +9925,13 @@ function parseWiseActivityCsv(rows, fileName) {
     const sourceName = row[cols.sourceName] || '';
     const targetName = row[cols.targetName] || '';
     const sourceAmount = num(row[cols.sourceAmount]);
-    const sourceCurrency = ((cols.sourceCurrency >= 0 && row[cols.sourceCurrency]) || '').toUpperCase();
+    const sourceCurrency = cleanCcy(cols.sourceCurrency >= 0 && row[cols.sourceCurrency]);
     const targetAmount = num(row[cols.targetAmount]);
-    const targetCurrency = ((cols.targetCurrency >= 0 && row[cols.targetCurrency]) || '').toUpperCase();
+    const targetCurrency = cleanCcy(cols.targetCurrency >= 0 && row[cols.targetCurrency]);
     const reference = row[cols.reference] || '';
     const note = cols.note >= 0 ? row[cols.note] : '';
     const sourceFee = num(row[cols.sourceFeeAmount]);
-    const sourceFeeCurrency = ((cols.sourceFeeCurrency >= 0 && row[cols.sourceFeeCurrency]) || '').toUpperCase();
+    const sourceFeeCurrency = cleanCcy(cols.sourceFeeCurrency >= 0 && row[cols.sourceFeeCurrency]);
 
     // Conversions: same payer = same payee (your own balances), or NEUTRAL direction, or cross-currency without IN/OUT
     const isOwnTransfer = sourceName && targetName && sourceName === targetName;
@@ -9775,7 +10015,7 @@ function finalizeStatement(transactions, fileName) {
   return { fileName, source: 'wise', currency, periodStart, periodEnd, transactions };
 }
 
-function parseDateFlexible(s) {
+function parseDateFlexible(s, order) {
   if (!s) return '';
   s = s.trim();
   const months = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
@@ -9793,6 +10033,7 @@ function parseDateFlexible(s) {
     let day, mo;
     if (a > 12) { day = a; mo = b; }            // unambiguous DD/MM
     else if (b > 12) { day = b; mo = a; }       // unambiguous MM/DD (US)
+    else if (order === 'mdy') { day = b; mo = a; } // ambiguous, and the rest of the file is month-first
     else { day = a; mo = b; }                    // ambiguous — default DD/MM (UK/ZA)
     return `${yr}-${String(mo).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   }
@@ -11016,14 +11257,13 @@ async function createQuoteFromProject(p, mode, withUnits) {
   const lines = projectQuoteLines(p, mode, withUnits);
   const bank = (state.settings.banking || []).find((x) => x.currency === baseCcy()) || (state.settings.banking || [])[0] || { id: 'sa' };
   const doc = {
-    id: uid('d-'), type: 'quote', number: state.settings.nextQt,
+    id: uid('d-'), type: 'quote', number: takeDocNumber('quote'),
     clientId: p.clientId || null, projectId: p.id, projectTitle: p.name,
     date: todayISO(), dueDate: null, expiry: addDays(todayISO(), 30),
     currency: baseCcy(), bankId: bank.id, lines,
     status: 'draft', paidDate: null, sourceQuoteId: null,
     notes: '', includeNotes: false, terms: termsFor('quote', p.clientId),
   };
-  state.settings.nextQt += 1;
   state.documents.push(doc);
   await saveState();
   toast('Created ' + docNumber(doc));
@@ -11031,6 +11271,7 @@ async function createQuoteFromProject(p, mode, withUnits) {
 }
 
 function openQuoteFromBudgetModal(p) {
+  if (!ensureCanCreate() || !requireCompanyDetails('create a quote')) return;
   const b = projectBudget(p);
   if (b.billTotal <= 0) { toast('Add some budget lines first'); return; }
   const flat = projectIsFlat(p);
@@ -12007,7 +12248,7 @@ function openDocEditor(docId, defaultType, presetClientId) {
     const today = todayISO();
     const firstClient = (presetClientId && state.clients.find((x) => x.id === presetClientId)) || state.clients[0];
     const startCcy = (firstClient && firstClient.currency) || baseCcy();
-    const num = type === 'invoice' ? state.settings.nextInv : type === 'credit' ? state.settings.nextCredit : state.settings.nextQt;
+    const num = peekDocNumber(type);
     doc = {
       id: uid('d-'),
       type,
@@ -12094,7 +12335,7 @@ function renderDocEditor() {
     <div class="page-head">
       <div>
         <div class="title">${d._isNew ? 'New' : 'Edit'} ${docTypeName(d)}</div>
-        <div class="sub">${docNumber(d)}</div>
+        <div class="sub" data-doc-number>${docNumber(d)}</div>
       </div>
       <div class="page-actions">
         <span id="ed-autosave" class="text-sm text-muted" style="align-self:center;min-width:54px;"></span>
@@ -12112,7 +12353,7 @@ function renderDocEditor() {
           <div class="opt ${d.type === 'quote' ? 'active' : ''}" data-type="quote">Quote</div>
           <div class="opt ${d.type === 'credit' ? 'active' : ''}" data-type="credit">Credit note</div>
         </div>
-        <div class="text-mid text-sm">${docNumber(d)}</div>
+        <div class="text-mid text-sm" data-doc-number>${docNumber(d)}</div>
       </div>
 
       <div class="form-grid">
@@ -12243,7 +12484,7 @@ function renderDocEditor() {
           <span>% of the total</span>
           <span class="text-muted" id="ed-deposit-amt">${Number(d.depositPct) > 0 ? '= ' + fmtMoney(t.deposit, d.currency) : ''}</span>
         </div>` : ''}
-        ${d.billingGroupId ? `<div class="text-sm text-muted" style="margin-top:8px;">Part of a billing group — ${Math.round(groupBilledPct(d))}% of this job is invoiced across ${billingGroupMembers(d).length} document${billingGroupMembers(d).length === 1 ? '' : 's'}${groupRemainingPct(d) > 0 ? `, ${groupRemainingPct(d)}% still to invoice` : ' (fully invoiced)'}.</div>` : ''}
+        ${billingGroupNoteHtml(d)}
       </div>` : ''}
 
       <div class="totals-box mt-24">
@@ -12300,7 +12541,7 @@ function bindEditorEvents() {
       if (savedIdx >= 0 && Number(state.settings[NEXT_KEY[oldType]]) !== Number(oldNumber) + 1
         && !confirm(`${docNumber(editingDoc)} has already been saved, and later ${docTypeName(editingDoc)}s have been numbered since. Changing it to a ${newType === 'credit' ? 'credit note' : newType} leaves ${docNumber(editingDoc)} missing from your ${docTypeName(editingDoc)} numbers.\n\nChange it anyway?`)) return;
       editingDoc.type = newType;
-      editingDoc.number = newType === 'invoice' ? state.settings.nextInv : newType === 'credit' ? state.settings.nextCredit : state.settings.nextQt;
+      editingDoc.number = peekDocNumber(newType, editingDoc.id);
       editingDoc.terms = termsFor(newType, editingDoc.clientId);
       if (newType === 'invoice') {
         editingDoc.dueDate = editingDoc.dueDate || addDays(editingDoc.date, paymentDaysFor(editingDoc.clientId));
@@ -12486,6 +12727,7 @@ function bindEditorEvents() {
     el.addEventListener('click', () => {
       let p = +el.dataset.deposit;
       const room = depositRoom(editingDoc);
+      if (room <= 0) { toast('The other invoices for this job already bill all of it. See the note below.', 5000); return; }
       // "Full" on a job that's already part-invoiced means the rest of it.
       if (p === 0 && room < 100) { p = room; toast(`This invoice bills the remaining ${room}%`); }
       else if (p > room) { toast(`Only ${room}% of this job is left to invoice`); p = room; }
@@ -12494,6 +12736,15 @@ function bindEditorEvents() {
       renderDocEditor();
       scheduleAutoSave();
     });
+  });
+  // Out of a job it doesn't belong to: from here on it is an invoice of its own.
+  const leave = host.querySelector('#ed-leave-group');
+  if (leave) leave.addEventListener('click', () => {
+    editingDoc.billingGroupId = null;
+    if (editingDoc.portionLabel === 'Balance') editingDoc.portionLabel = '';
+    renderDocEditor();
+    scheduleAutoSave();
+    toast('Separated. Choose any percentage for this invoice.', 4000);
   });
   // Custom: any percentage (a 40% deposit leaves 60% for the balance invoice).
   const customOpt = host.querySelector('[data-deposit-custom]');
@@ -12518,7 +12769,7 @@ function bindEditorEvents() {
       let v = parseFloat(pctIn.value);
       const room = depositRoom(editingDoc);
       if (!(v > 0)) v = 0;   // cleared: bill the full amount
-      if (v > room) { toast(`Only ${room}% of this job is left to invoice`); v = room; }
+      if (v > room) { toast(room > 0 ? `Only ${room}% of this job is left to invoice, so this is ${room}%` : 'The other invoices for this job already bill all of it. See the note below.', 5000); v = room; }
       editingDoc.depositPct = Math.round(v * 100) / 100;
       renderDocEditor();
       scheduleAutoSave();
@@ -12711,9 +12962,18 @@ window.addEventListener('resize', () => {
 
 // Debounced auto-save of the open document.
 let autoSaveTimer = null;
+// A new document takes its number at its first save. If that number went to
+// another document while this one was open, it gets the next free one.
+function keepDocNumberFree(d) {
+  if (!docNumberTaken(d)) return;
+  const was = docNumber(d);
+  d.number = peekDocNumber(d.type, d.id);
+  toast(`${was} was used meanwhile, so this is ${docNumber(d)}`, 5000);
+  document.querySelectorAll('[data-doc-number]').forEach((el) => { el.textContent = docNumber(d); });
+}
 function setAutoSaveStatus(s) {
   const el = document.getElementById('ed-autosave');
-  if (el) el.textContent = s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved ✓' : '';
+  if (el) el.textContent = s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved ✓' : s === 'failed' ? 'Not saved' : '';
 }
 function scheduleAutoSave() {
   if (autoSaveTimer) clearTimeout(autoSaveTimer);
@@ -12734,14 +12994,12 @@ async function doAutoSave() {
   if (idx >= 0) {
     state.documents[idx] = { ...d };
   } else {
+    keepDocNumberFree(d);
     state.documents.push({ ...d });
-    if (d.type === 'invoice') state.settings.nextInv = d.number + 1;
-    else if (d.type === 'credit') state.settings.nextCredit = d.number + 1;
-    else state.settings.nextQt = d.number + 1;
+    claimDocNumber(d.type, d.number);
   }
   delete editingDoc._isNew;
-  await saveState();
-  setAutoSaveStatus('saved');
+  setAutoSaveStatus((await saveState()) ? 'saved' : 'failed');
 }
 
 async function saveDocFromEditor(redirect) {
@@ -12755,13 +13013,12 @@ async function saveDocFromEditor(redirect) {
   if (idx >= 0) {
     state.documents[idx] = { ...d };
   } else {
+    keepDocNumberFree(d);
     state.documents.push({ ...d });
-    if (d.type === 'invoice') state.settings.nextInv = d.number + 1;
-    else if (d.type === 'credit') state.settings.nextCredit = d.number + 1;
-    else state.settings.nextQt = d.number + 1;
+    claimDocNumber(d.type, d.number);
   }
   delete editingDoc._isNew;
-  await saveState();
+  if (!(await saveState())) { setAutoSaveStatus('failed'); return; }   // stay in the editor: the work is still on screen
   toast('Saved');
   if (redirect) {
     editingDoc = null;
@@ -12955,7 +13212,7 @@ function openDocPreview(docId) {
     toastUndo(`Deleted ${docNumber(removed)}${released ? '. The next one reuses its number' : ''}`, async () => {
       // Its number may have been reused meanwhile: then it comes back with a new one.
       const before = docNumber(removed);
-      if (state.documents.some((x) => x.type === removed.type && Number(x.number) === Number(removed.number))) removed.number = Number(state.settings[NEXT_KEY[removed.type]]);
+      if (state.documents.some((x) => x.type === removed.type && Number(x.number) === Number(removed.number))) removed.number = peekDocNumber(removed.type, removed.id);
       claimDocNumber(removed.type, removed.number);
       if (docNumber(removed) !== before) setTimeout(() => toast(`Restored as ${docNumber(removed)}`), 50);
       state.documents.push(removed);
@@ -13018,9 +13275,14 @@ async function cloneDocument(docId, opts = {}) {
   if (!d) return null;
   const clone = JSON.parse(JSON.stringify(d));
   clone.id = uid('d-');
-  clone.number = d.type === 'invoice' ? state.settings.nextInv : state.settings.nextQt;
-  if (d.type === 'invoice') state.settings.nextInv = clone.number + 1;
-  else state.settings.nextQt = clone.number + 1;
+  // Its own type's next number: a duplicated credit note used to take (and
+  // move) the QUOTE counter.
+  clone.number = takeDocNumber(clone.type);
+  // A duplicate is a new job: left in the original's billing group it counted
+  // towards that job's 100%, and "Invoice balance" was never offered for it.
+  clone.billingGroupId = null;
+  if (clone.portionLabel === 'Balance') clone.portionLabel = '';
+  if (clone.type === 'credit') clone.status = 'draft';
   clone.date = todayISO();
   if (clone.type === 'invoice') clone.dueDate = addDays(clone.date, paymentDaysFor(clone.clientId));
   if (clone.type === 'quote') clone.expiry = addDays(clone.date, 30);
@@ -13176,8 +13438,7 @@ async function createBalanceInvoice(docId) {
   if (!src.billingGroupId) src.billingGroupId = uid('bg-');
   const clone = JSON.parse(JSON.stringify(src));
   clone.id = uid('d-');
-  clone.number = state.settings.nextInv;
-  state.settings.nextInv += 1;
+  clone.number = takeDocNumber('invoice');
   clone.date = todayISO();
   clone.dueDate = addDays(clone.date, paymentDaysFor(clone.clientId));
   clone.status = 'draft';
@@ -13214,7 +13475,7 @@ async function createCreditNoteFromInvoice(invoiceId) {
     ...JSON.parse(JSON.stringify(inv)),
     id: uid('d-'),
     type: 'credit',
-    number: state.settings.nextCredit,
+    number: takeDocNumber('credit'),
     date: today,
     dueDate: null,
     expiry: null,
@@ -13228,7 +13489,6 @@ async function createCreditNoteFromInvoice(invoiceId) {
     appliesToInvoiceId: inv.id,
     terms: '',
   };
-  state.settings.nextCredit += 1;
   state.documents.push(cn);
   await saveState();
   toast(`Created ${docNumber(cn)} against ${docNumber(inv)}`);
@@ -13244,7 +13504,7 @@ async function convertQuoteToInvoice(quoteId) {
     ...JSON.parse(JSON.stringify(q)),
     id: uid('d-'),
     type: 'invoice',
-    number: state.settings.nextInv,
+    number: takeDocNumber('invoice'),
     date: today,
     dueDate: addDays(today, paymentDaysFor(q.clientId)),
     expiry: null,
@@ -13253,7 +13513,6 @@ async function convertQuoteToInvoice(quoteId) {
     sourceQuoteId: q.id,
     terms: termsFor('invoice', q.clientId),
   };
-  state.settings.nextInv += 1;
   q.status = 'converted';
   state.documents.push(inv);
   await saveState();
@@ -13820,7 +14079,7 @@ function renderSettingsBusiness() {
         <div class="field"><label>Credit note prefix</label><input data-cs="creditPrefix" value="${escapeHtml(state.settings.creditPrefix ?? 'CN-')}" placeholder="CN-" /></div>
         <div class="field"><label>Number length <span class="text-muted">(zero-padded digits)</span></label><input data-cs="numberDigits" type="number" min="1" max="8" value="${Number(state.settings.numberDigits) || 4}" /></div>
       </div>
-      <div class="text-sm text-mid" style="margin-top:10px;">Next invoice will be numbered <strong>${escapeHtml(docNumber({ type: 'invoice', number: state.settings.nextInv }))}</strong>. Continuing from another tool? Set the prefix and next number to match your existing scheme.</div>
+      <div class="text-sm text-mid" style="margin-top:10px;">Next invoice will be numbered <strong>${escapeHtml(docNumber({ type: 'invoice', number: peekDocNumber('invoice') }))}</strong>. Continuing from another tool? Set the prefix and next number to match your existing scheme.</div>
     </div>
 
     <div class="settings-section" data-focus-id="banking">
@@ -14107,7 +14366,15 @@ function bindSettingsEvents() {
     el.addEventListener('change', async () => {
       const f = el.dataset.cs;
       let v = el.value;
-      if (f === 'nextInv' || f === 'nextQt' || f === 'nextCredit' || f === 'autoLockMinutes') v = Number(v) || 0;
+      if (f === 'autoLockMinutes') v = Number(v) || 0;
+      if (f === 'nextInv' || f === 'nextQt' || f === 'nextCredit') {
+        // A whole number from 1. Zero, blanks and decimals used to be accepted
+        // and printed as INV-0000 or INV-10.5.
+        v = Math.max(1, Math.floor(Number(v) || 1));
+        const type = f === 'nextInv' ? 'invoice' : f === 'nextQt' ? 'quote' : 'credit';
+        const free = (() => { const keep = state.settings[f]; state.settings[f] = v; const n = peekDocNumber(type); state.settings[f] = keep; return n; })();
+        if (free !== v) toast(`${docNumber({ type, number: v })} is already used, so the next one will be ${docNumber({ type, number: free })}`, 6000);
+      }
       if (f === 'vatPercent') v = Math.max(0, Number(v) || 0);
       if (f === 'taxYearStartMonth') v = Number(v) || 3;
       if (f === 'defaultHourlyRate') v = Math.max(0, Number(v) || 0);
@@ -14140,7 +14407,7 @@ function bindSettingsEvents() {
         const note = host.querySelector('#auto-lock-note');
         if (note) note.textContent = autoLockNote(Number(v));
       }
-      if (['invoicePrefix','quotePrefix','numberDigits','nextInv','nextQt'].includes(f)) render(); // refresh the numbering example
+      if (['invoicePrefix','quotePrefix','creditPrefix','numberDigits','nextInv','nextQt','nextCredit'].includes(f)) render(); // refresh the numbering example
       if (f === 'brandName' || f === 'appTitle') applyBrand();
       if (f === 'name') { renderEntitySwitcher(); applyBrand(); }
       if (f === 'baseCurrency') {
@@ -14421,6 +14688,8 @@ function bindSettingsEvents() {
 }
 
 function openHistoricalModal() {
+  if (!ensureCanCreate()) return;   // adding history adds invoices
+  if (!state.clients.length) { toast('Add a client first, then add their past invoices'); return; }
   const html = `
     <div class="modal-overlay" id="modal-overlay">
       <div class="modal" style="max-width:520px;">
@@ -14442,7 +14711,9 @@ function openHistoricalModal() {
               <label>Currency</label>
               <select id="h-currency">${currencyOptions(baseCcy())}</select>
             </div>
-            <div class="field"><label>Total amount</label><input id="h-total" type="number" step="any" /></div>
+            <div class="field"><label>Total amount</label><input id="h-total" type="number" step="any" />
+              ${vatRate() > 0 ? `<label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-weight:400;text-transform:none;letter-spacing:0;"><input id="h-vat" type="checkbox" checked style="width:auto;" /> <span class="text-sm">This total includes ${vatRate()}% VAT</span></label>` : ''}
+            </div>
             <div class="field">
               <label>Status</label>
               <select id="h-status">
@@ -14464,44 +14735,39 @@ function openHistoricalModal() {
     </div>
   `;
   showModal(html);
-  document.getElementById('h-save').addEventListener('click', async () => {
-    const num = +document.getElementById('h-num').value;
-    const total = Number(document.getElementById('h-total').value) || 0;
-    if (!num || !total) { toast('Number and total are required'); return; }
-    const currency = document.getElementById('h-currency').value;
-    const isZAR = docHasVat(currency);
+  // VAT follows the currency, as it does on a new invoice, until the box is touched.
+  const hVat = document.getElementById('h-vat');
+  let hVatTouched = false;
+  if (hVat) {
+    hVat.addEventListener('change', () => { hVatTouched = true; });
+    document.getElementById('h-currency').addEventListener('change', (e) => { if (!hVatTouched) hVat.checked = docHasVat(e.target.value); });
+  }
+  document.getElementById('h-save').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (btn.disabled) return;   // a double-click added it twice, both paid
+    const num = Number(document.getElementById('h-num').value);
+    const total = round2(Number(document.getElementById('h-total').value) || 0);
+    if (!Number.isInteger(num) || num < 1) { toast('The invoice number needs to be a whole number, like 815'); return; }
+    if (!(total > 0)) { toast('The total needs to be more than zero'); return; }
+    const clash = state.documents.find((d) => d.type === 'invoice' && Number(d.number) === num);
+    if (clash) { toast(`${docNumber(clash)} already exists (${clientName(clash.clientId)}, ${fmtDate(clash.date)}). Use a different number.`, 6000); return; }
+    const clientId = document.getElementById('h-client').value;
+    if (!clientId) { toast('Add a client first'); return; }
     const status = document.getElementById('h-status').value;
     const date = document.getElementById('h-date').value || todayISO();
-    const desc = document.getElementById('h-desc').value || 'Services';
-    // Reverse-calc unit price so totals come out right (VAT-inclusive total → ex-VAT line)
-    const price = isZAR ? total / (1 + vatRate() / 100) : total;
-    const doc = {
-      id: uid('d-'),
-      type: 'invoice',
-      number: num,
-      clientId: document.getElementById('h-client').value,
-      currency,
-      bankId: state.settings.banking.find((b) => b.currency === currency)?.id || 'sa',
-      date,
-      dueDate: addDays(date, paymentDaysFor(document.getElementById('h-client').value)),
-      expiry: null,
-      projectTitle: document.getElementById('h-project').value || '',
-      poNumber: '',
-      lines: [{ id: uid('l-'), desc, qty: 1, price, vat: isZAR }],
-      depositPct: 0,
-      terms: termsFor('invoice', document.getElementById('h-client').value),
-      notes: '',
-      includeNotes: false,
-      status,
-      paidDate: status === 'paid' ? date : null,
-      sourceQuoteId: null,
-    };
+    btn.disabled = true;
+    const doc = importedInvoiceDoc({
+      number: num, clientId, currency: document.getElementById('h-currency').value, date,
+      total, withVat: !!(hVat && hVat.checked), description: document.getElementById('h-desc').value || 'Services',
+      projectTitle: document.getElementById('h-project').value || '', status, paidDate: status === 'paid' ? date : null,
+      terms: termsFor('invoice', clientId),
+    });
     state.documents.push(doc);
-    if (num >= state.settings.nextInv) state.settings.nextInv = num + 1;
-    await saveState();
+    claimDocNumber('invoice', num);
+    if (!(await saveState())) { btn.disabled = false; return; }
     closeModal();
     render();
-    toast('Added INV-' + String(num).padStart(4, '0'));
+    toast('Added ' + docNumber(doc));
   });
 }
 
@@ -14550,13 +14816,24 @@ function openChangePasswordModal() {
     if (!curOk) { err.textContent = 'Current password is incorrect.'; return; }
     if (n1.length < 8) { err.textContent = 'New password must be at least 8 characters.'; return; }
     if (n1 !== n2) { err.textContent = 'New passwords do not match.'; return; }
-    await ensureDek();
-    // Re-wrap the SAME data key with the new password. Any recovery wrapper is
-    // untouched, so an existing recovery phrase keeps working.
-    currentWrappers = (currentWrappers || []).filter((w) => w.type !== 'password');
-    currentWrappers.unshift(await wrapDek('password', n1, currentDek));
-    currentPassword = n1;
-    await saveState();
+    const btn = document.getElementById('cp-save');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      await ensureDek();
+      // Re-wrap the SAME data key with the new password. Any recovery wrapper is
+      // untouched, so an existing recovery phrase keeps working. The new door is
+      // made first and swapped in at once: no moment without a password door.
+      const door = await wrapDek('password', n1, currentDek);
+      const before = { wrappers: currentWrappers, password: currentPassword };
+      currentWrappers = [door].concat((currentWrappers || []).filter((w) => w.type !== 'password'));
+      currentPassword = n1;
+      if (!(await saveState())) {
+        currentWrappers = before.wrappers; currentPassword = before.password;
+        err.textContent = 'Your password was not changed: Simpl couldn\'t save just now. Your old password still works.';
+        return;
+      }
+    } finally { btn.disabled = false; }
     closeModal();
     toast('Password changed');
     offerToSavePassword(n1);
@@ -15307,6 +15584,7 @@ function downloadBulkTemplates() {
 }
 
 function openBulkImportPicker(kind) {
+  if (!ensureCanCreate()) return;   // imports create invoices and clients
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = '.csv';
@@ -15358,27 +15636,42 @@ function openBulkInvoicePreview(rows, fileName) {
   }
   const items = [];
   const errors = [];
+  const cell = (row, i) => (i >= 0 ? (row[i] == null ? '' : row[i]).toString().trim() : '');
+  // Day-first or month-first is decided once for the whole file.
+  const order = dateOrderOf(rows.slice(1).flatMap((row) => (row ? [cell(row, cols.date), cell(row, cols.due_date), cell(row, cols.paid_date)] : [])));
+  const seen = new Set();
   for (let r = 1; r < rows.length; r++) {
     const row = rows[r];
     if (!row || row.length < 2 || row.every((c) => !(c || '').toString().trim())) continue;
-    const num = parseInt((row[cols.number] || '').toString().replace(/[^\d]/g, ''), 10);
-    const date = parseDateFlexible((row[cols.date] || '').toString().trim());
-    const clientName = (row[cols.client] || '').toString().trim();
-    const currency = ((row[cols.currency] || '').toString().trim() || baseCcy()).toUpperCase();
-    const subtotal = parseFloat(((row[cols.subtotal] || '0') + '').replace(/[, ]/g, '')) || 0;
-    const vatPct = cols.vat_pct >= 0 ? (parseFloat(((row[cols.vat_pct] || '0') + '').replace(/[, ]/g, '')) || 0) : 0;
-    const totalRaw = cols.total >= 0 ? parseFloat(((row[cols.total] || '0') + '').replace(/[, ]/g, '')) : null;
-    const total = totalRaw && totalRaw > 0 ? totalRaw : subtotal * (1 + vatPct / 100);
+    const skip = (why) => errors.push(`Row ${r + 1}: ${why} — skipped`);
+    const num = parseInt(cell(row, cols.number).replace(/[^\d]/g, ''), 10);
+    const date = parseDateFlexible(cell(row, cols.date), order);
+    const clientName = cell(row, cols.client);
+    const rawCcy = cell(row, cols.currency);
+    const currency = rawCcy ? cleanCcy(rawCcy) : baseCcy();
+    const subtotal = parseAmountCell(cell(row, cols.subtotal));
+    const vatPct = Math.max(0, parseAmountCell(cell(row, cols.vat_pct)) || 0);
+    const totalCell = parseAmountCell(cell(row, cols.total));
+    // What the invoice came to: its Total column, else subtotal plus VAT. This
+    // is the figure shown below, and the figure stored.
+    const total = round2(totalCell != null && totalCell > 0 ? totalCell : (subtotal || 0) * (1 + vatPct / 100));
+    // VAT is in that total when the file gives a VAT %, or a total above its subtotal.
+    const withVat = vatPct > 0 || (totalCell != null && subtotal != null && totalCell - subtotal > 0.005);
     // Blank means paid (it's history); any other word is mapped onto Simpl's four.
     const status = cols.status >= 0 ? (normaliseInvoiceStatus(row[cols.status]) || 'paid') : 'paid';
-    const paidDate = cols.paid_date >= 0 ? parseDateFlexible((row[cols.paid_date] || '').toString().trim()) || null : null;
-    const projectTitle = cols.project_title >= 0 ? (row[cols.project_title] || '').toString().trim() : '';
-    const description = cols.description >= 0 ? (row[cols.description] || '').toString().trim() : (projectTitle || 'Services');
-    if (!num || !date || !clientName || subtotal <= 0) {
-      errors.push(`Row ${r + 1}: missing/invalid number/date/client/subtotal — skipped`);
-      continue;
-    }
-    items.push({ rowIdx: r + 1, num, date, due_date: cols.due_date >= 0 ? parseDateFlexible((row[cols.due_date] || '').toString()) : addDays(date, 7), clientName, currency, subtotal, vatPct, total, status, paidDate, projectTitle, description });
+    const paidDate = parseDateFlexible(cell(row, cols.paid_date), order) || null;
+    const dueDate = parseDateFlexible(cell(row, cols.due_date), order) || null;
+    const projectTitle = cell(row, cols.project_title);
+    const description = cols.description >= 0 ? cell(row, cols.description) : (projectTitle || 'Services');
+    if (!num || !clientName) { skip('no invoice number or client'); continue; }
+    if (!isRealDate(date)) { skip(`the date "${cell(row, cols.date)}" isn't one Simpl can read`); continue; }
+    if (!currency) { skip(`"${rawCcy}" isn't a currency code (use ZAR, USD, EUR…)`); continue; }
+    if (subtotal == null || subtotal <= 0 || !(total > 0)) { skip(`the amount "${cell(row, cols.subtotal)}" isn't a number above zero`); continue; }
+    if (seen.has(num)) { skip(`invoice number ${num} appears twice in this file`); continue; }
+    if (state.documents.some((d) => d.type === 'invoice' && Number(d.number) === num)) { skip(`invoice number ${num} is already in Simpl`); continue; }
+    seen.add(num);
+    items.push({ rowIdx: r + 1, num, date, due_date: isRealDate(dueDate) ? dueDate : null, clientName, currency, subtotal, vatPct, total, withVat, status,
+      paidDate: isRealDate(paidDate) ? paidDate : null, projectTitle, description });
   }
   if (!items.length) { alert('No valid rows to import. Errors:\n' + errors.join('\n')); return; }
 
@@ -15404,12 +15697,12 @@ function openBulkInvoicePreview(rows, fileName) {
           <div class="doc-list" style="overflow-x:auto;">
             <table style="min-width:820px;">
               <thead>
-                <tr><th>#</th><th>Date</th><th>Client</th><th class="amount">Total</th><th>Status</th><th>Paid</th></tr>
+                <tr><th>#</th><th>Date</th><th>Client</th><th class="amount">Total${vatRate() > 0 ? ' (incl. VAT)' : ''}</th><th>Status</th><th>Paid</th></tr>
               </thead>
               <tbody>
                 ${clientPlan.slice(0, 50).map((it) => `
                   <tr>
-                    <td class="num">INV-${String(it.num).padStart(4, '0')}</td>
+                    <td class="num">${escapeHtml(docNumber({ type: 'invoice', number: it.num }))}</td>
                     <td>${fmtDate(it.date)}</td>
                     <td>${escapeHtml(it.clientName)}${it.clientWillBeCreated ? ' <span class="chip chip-on-dark has-accent" style="margin-left:6px;">new</span>' : ''}</td>
                     <td class="amount">${fmtMoney(it.total, it.currency)}</td>
@@ -15430,54 +15723,66 @@ function openBulkInvoicePreview(rows, fileName) {
     </div>
   `;
   showModal(html);
-  document.getElementById('bulk-inv-confirm').addEventListener('click', async () => {
+  document.getElementById('bulk-inv-confirm').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (btn.disabled) return;      // a double-click imported the clients twice
+    btn.disabled = true;
     // Create missing clients first
     for (const name of newClientNames) {
-      const c = { id: 'cl-' + Math.random().toString(36).slice(2, 10), name, addr: '', email: '', contact: '', vat: '' };
-      state.clients.push(c);
+      if (state.clients.some((c) => c.name.trim().toLowerCase() === name.toLowerCase())) continue;
+      state.clients.push({ id: 'cl-' + Math.random().toString(36).slice(2, 10), name, addr: '', email: '', contact: '', vat: '' });
     }
-    // Re-resolve clientIds now that new ones exist
-    const finalPlan = clientPlan.map((p) => ({ ...p, clientId: state.clients.find((c) => c.name.toLowerCase() === p.clientName.toLowerCase())?.id }));
     let imported = 0;
-    let highestInv = state.settings.nextInv || 1;
-    for (const it of finalPlan) {
-      const id = 'd-inv' + String(it.num).padStart(4, '0');
+    for (const it of clientPlan) {
       // Skip if same number already exists
-      if (state.documents.some((d) => d.type === 'invoice' && d.number === it.num)) continue;
-      const isZAR = docHasVat(it.currency);
-      const vatBoolean = it.vatPct > 0 && isZAR;
-      const line = { id: 'l-' + Math.random().toString(36).slice(2, 8), desc: it.description || 'Services', qty: 1, price: it.subtotal, vat: vatBoolean };
-      const doc = {
-        id,
-        type: 'invoice',
-        number: it.num,
-        clientId: it.clientId,
-        currency: it.currency,
-        bankId: state.settings.banking.find((b) => b.currency === it.currency)?.id || 'sa',
-        date: it.date,
-        dueDate: it.due_date || addDays(it.date, 7),
-        expiry: null,
-        projectTitle: it.projectTitle,
-        poNumber: '',
-        lines: [line],
-        depositPct: 0,
-        terms: '',
-        notes: 'Imported via bulk CSV.',
-        includeNotes: false,
-        status: it.status,
-        paidDate: it.paidDate || (it.status === 'paid' ? it.date : null),
-        sourceQuoteId: null,
-      };
-      state.documents.push(doc);
-      if (it.num >= highestInv) highestInv = it.num + 1;
+      if (state.documents.some((d) => d.type === 'invoice' && Number(d.number) === it.num)) continue;
+      const clientId = state.clients.find((c) => c.name.trim().toLowerCase() === it.clientName.toLowerCase())?.id;
+      state.documents.push(importedInvoiceDoc({
+        number: it.num, clientId, currency: it.currency, date: it.date, dueDate: it.due_date,
+        total: it.total, withVat: it.withVat, description: it.description || 'Services', projectTitle: it.projectTitle,
+        status: it.status, paidDate: it.paidDate, notes: 'Imported via bulk CSV.',
+      }));
+      claimDocNumber('invoice', it.num);
       imported++;
     }
-    state.settings.nextInv = highestInv;
-    await saveState();
+    if (!(await saveState())) { btn.disabled = false; return; }
     closeModal();
     render();
-    toast(`Imported ${imported} invoices · ${newClientNames.length} new clients`);
+    toast(`Imported ${imported} invoice${imported === 1 ? '' : 's'} · ${newClientNames.length} new client${newClientNames.length === 1 ? '' : 's'}`);
   });
+}
+
+/* One past invoice, from a CSV row, a PDF or the "Add historical invoice"
+   form. All three store the total the user was shown, to the cent: the line
+   is worked back from it (linesForTotal), never taken from a separate
+   subtotal the user didn't see. `withVat` = that total includes VAT. */
+function importedInvoiceDoc(o) {
+  const withVat = !!o.withVat && vatRate() > 0;
+  const doc = {
+    id: o.id || uid('d-'),
+    type: 'invoice',
+    number: o.number,
+    clientId: o.clientId,
+    currency: o.currency,
+    bankId: state.settings.banking.find((b) => b.currency === o.currency)?.id || 'sa',
+    date: o.date,
+    dueDate: o.dueDate || addDays(o.date, paymentDaysFor(o.clientId)),
+    expiry: null,
+    projectTitle: o.projectTitle || '',
+    poNumber: '',
+    lines: linesForTotal(o.total, withVat ? vatRate() : 0, o.description).map((l) => ({ id: uid('l-'), ...l })),
+    depositPct: 0,
+    terms: o.terms || '',
+    notes: o.notes || '',
+    includeNotes: false,
+    status: o.status || 'paid',
+    paidDate: o.paidDate || ((o.status || 'paid') === 'paid' ? o.date : null),
+    sourceQuoteId: null,
+  };
+  // VAT follows the currency unless the document says otherwise: say so when
+  // this one differs (VAT on a foreign-currency invoice, or none on a local one).
+  if (withVat !== docHasVat(o.currency)) doc.chargeVat = withVat;
+  return doc;
 }
 
 // --- Bulk client import ---
@@ -15585,6 +15890,7 @@ function openBulkPdfImport() {
     return;
   }
   if (!state) { alert('Vault is locked.'); return; }
+  if (!ensureCanCreate()) return;   // imports create invoices
   resetLockTimer();
   // Point pdf.js at the inlined worker (Blob URL set up at load time)
   if (window.__pdfWorkerUrl) {
@@ -15928,7 +16234,8 @@ function extractInvoiceFields(text, fileName) {
 let pdfReviewState = null;
 
 function openPdfReviewModal(results) {
-  pdfReviewState = { items: results.map((r, i) => ({ idx: i, ...r, ...r.extracted, _enabled: r.ok })) };
+  // "Incl. VAT" starts ticked where the PDF showed a VAT amount.
+  pdfReviewState = { items: results.map((r, i) => ({ idx: i, ...r, ...r.extracted, _enabled: r.ok, _withVat: !!(r.extracted && Number(r.extracted.vat) > 0) })) };
   renderPdfReviewModal();
 }
 
@@ -15952,6 +16259,7 @@ function renderPdfReviewModal() {
         <td><input data-pdfr="${idx}.client" value="${escapeHtml(it.client || '')}" placeholder="—" style="min-width:140px;" /></td>
         <td><select data-pdfr="${idx}.currency">${currencyOptions(it.currency || baseCcy())}</select></td>
         <td><input data-pdfr="${idx}.total" type="number" step="any" value="${it.total ?? ''}" placeholder="—" style="max-width:120px;" /></td>
+        ${vatRate() > 0 ? `<td style="text-align:center;"><input type="checkbox" data-pdfr-vat="${idx}" ${it._withVat ? 'checked' : ''} title="The total includes ${vatRate()}% VAT" /></td>` : ''}
         <td><select data-pdfr="${idx}.status">${['paid','sent','draft','overdue'].map((s) => `<option value="${s}" ${s === (it.status || 'paid') ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
         <td><input data-pdfr="${idx}.paidDate" type="date" value="${it.paidDate || ''}" /></td>
         <td><input data-pdfr="${idx}.projectTitle" value="${escapeHtml(it.projectTitle || '')}" placeholder="—" style="min-width:140px;" /></td>
@@ -15982,6 +16290,7 @@ function renderPdfReviewModal() {
                   <th>Client</th>
                   <th>Ccy</th>
                   <th>Total</th>
+                  ${vatRate() > 0 ? '<th title="Tick when the total includes VAT">Incl. VAT</th>' : ''}
                   <th>Status</th>
                   <th>Paid date</th>
                   <th>Project</th>
@@ -15991,7 +16300,7 @@ function renderPdfReviewModal() {
             </table>
           </div>
           <div class="text-sm text-mid" style="margin-top:14px;">
-            Tip: highlighted rows are missing fields or have low confidence — review them carefully. Status defaults to "paid" since this is historical import; paid date defaults to invoice date.
+Each invoice is saved at exactly the Total shown here${vatRate() > 0 ? `, with ${vatRate()}% VAT worked back out of it when "Incl. VAT" is ticked` : ''}. Highlighted rows are missing something or were hard to read: check them against the PDF. Status starts as "paid" because this is history; the paid date starts as the invoice date.
           </div>
         </div>
         <div class="modal-foot">
@@ -16011,6 +16320,9 @@ function renderPdfReviewModal() {
       pdfReviewState.items[i][field] = (el.type === 'number' && v !== '') ? parseFloat(v) : v;
     });
   });
+  document.querySelectorAll('[data-pdfr-vat]').forEach((el) => {
+    el.addEventListener('change', () => { pdfReviewState.items[+el.dataset.pdfrVat]._withVat = el.checked; });
+  });
   document.querySelectorAll('[data-pdfr-on]').forEach((el) => {
     el.addEventListener('change', () => {
       const i = +el.dataset.pdfrOn;
@@ -16023,75 +16335,61 @@ function renderPdfReviewModal() {
 }
 
 async function applyPdfReview() {
-  if (!pdfReviewState) return;
+  if (!pdfReviewState || pdfReviewState.busy) return;
   const items = pdfReviewState.items.filter((i) => i._enabled);
   const errors = [];
   const plan = [];
+  const seen = new Set();
   for (const it of items) {
-    if (!it.number || !it.date || !it.client || !it.total) {
-      errors.push(`${it.fileName}: missing required field(s)`);
+    const number = Math.floor(Number(it.number));
+    const total = round2(Number(it.total));
+    if (!(number >= 1) || !isRealDate(it.date) || !String(it.client || '').trim() || !(total > 0)) {
+      errors.push(`${it.fileName}: needs a number, date, client and total`);
       continue;
     }
-    plan.push(it);
+    if (seen.has(number) || state.documents.some((d) => d.type === 'invoice' && Number(d.number) === number)) {
+      errors.push(`${it.fileName}: invoice number ${number} is already used`);
+      continue;
+    }
+    seen.add(number);
+    plan.push({ ...it, number, total, client: String(it.client).trim(), currency: cleanCcy(it.currency) || baseCcy() });
   }
   if (!plan.length) {
-    alert('Nothing to import — every row has a missing required field.\n\n' + errors.join('\n'));
+    alert('Nothing to import:\n\n' + errors.join('\n'));
     return;
   }
   // A million or more on one invoice is almost always a misread number (a bank
   // account or phone number), so it is never imported without a second look.
-  const huge = plan.filter((it) => Number(it.total) >= 1000000);
-  if (huge.length && !confirm(`${huge.length === 1 ? 'This amount looks' : 'These amounts look'} too large to be right:\n\n${huge.map((it) => `${it.fileName}: ${fmtMoney(Number(it.total), it.currency || baseCcy())}`).join('\n')}\n\nOften it's a bank account or phone number read by mistake. Import anyway?`)) return;
+  const huge = plan.filter((it) => it.total >= 1000000);
+  if (huge.length && !confirm(`${huge.length === 1 ? 'This amount looks' : 'These amounts look'} too large to be right:\n\n${huge.map((it) => `${it.fileName}: ${fmtMoney(it.total, it.currency)}`).join('\n')}\n\nOften it's a bank account or phone number read by mistake. Import anyway?`)) return;
+  pdfReviewState.busy = true;
   // Create missing clients
   const newClientNames = [...new Set(plan
-    .filter((p) => !state.clients.find((c) => c.name.toLowerCase() === p.client.toLowerCase()))
+    .filter((p) => !state.clients.find((c) => c.name.trim().toLowerCase() === p.client.toLowerCase()))
     .map((p) => p.client))];
   for (const name of newClientNames) {
     state.clients.push({ id: 'cl-' + Math.random().toString(36).slice(2, 10), name, addr: '', email: '', contact: '', vat: '' });
   }
-  // Create invoices
+  // Create invoices: each at exactly the total on the review screen.
   let imported = 0;
-  let highestInv = state.settings.nextInv || 1;
   for (const it of plan) {
-    if (state.documents.some((d) => d.type === 'invoice' && d.number === it.number)) continue;
-    const client = state.clients.find((c) => c.name.toLowerCase() === it.client.toLowerCase());
-    const isZAR = docHasVat(it.currency);
-    const subtotal = it.subtotal && !isNaN(it.subtotal) ? it.subtotal : (isZAR && it.vat ? it.total - it.vat : it.total);
-    const vatBoolean = !!(isZAR && it.vat && it.vat > 0);
-    const id = 'd-inv' + String(it.number).padStart(4, '0');
-    const doc = {
-      id,
-      type: 'invoice',
-      number: it.number,
-      clientId: client.id,
-      currency: it.currency,
-      bankId: state.settings.banking.find((b) => b.currency === it.currency)?.id || 'sa',
-      date: it.date,
-      dueDate: it.dueDate || addDays(it.date, 7),
-      expiry: null,
-      projectTitle: it.projectTitle || '',
-      poNumber: '',
-      lines: [{ id: 'l-' + Math.random().toString(36).slice(2, 8), desc: it.description || it.projectTitle || 'Services', qty: 1, price: subtotal, vat: vatBoolean }],
-      depositPct: 0,
-      terms: '',
-      notes: 'Imported via PDF bulk import.',
-      includeNotes: false,
-      status: it.status || 'paid',
-      paidDate: it.paidDate || (it.status === 'paid' ? it.date : null),
-      sourceQuoteId: null,
-    };
-    state.documents.push(doc);
-    if (it.number >= highestInv) highestInv = it.number + 1;
+    const client = state.clients.find((c) => c.name.trim().toLowerCase() === it.client.toLowerCase());
+    state.documents.push(importedInvoiceDoc({
+      number: it.number, clientId: client.id, currency: it.currency, date: it.date, dueDate: isRealDate(it.dueDate) ? it.dueDate : null,
+      total: it.total, withVat: !!it._withVat, description: it.description || it.projectTitle || 'Services', projectTitle: it.projectTitle,
+      status: it.status || 'paid', paidDate: isRealDate(it.paidDate) ? it.paidDate : null, notes: 'Imported via PDF bulk import.',
+    }));
+    claimDocNumber('invoice', it.number);
     imported++;
   }
-  state.settings.nextInv = highestInv;
-  await saveState();
+  if (!(await saveState())) { pdfReviewState.busy = false; return; }
   pdfReviewState = null;
   closeModal();
   render();
-  let msg = `Imported ${imported} invoices · ${newClientNames.length} new clients`;
-  if (errors.length) msg += ` · ${errors.length} skipped (missing fields)`;
-  toast(msg);
+  let msg = `Imported ${imported} invoice${imported === 1 ? '' : 's'} · ${newClientNames.length} new client${newClientNames.length === 1 ? '' : 's'}`;
+  if (errors.length) msg += ` · ${errors.length} skipped`;
+  toast(msg, errors.length ? 6000 : 2200);
+  if (errors.length) setTimeout(() => alert('Not imported:\n\n' + errors.join('\n')), 100);
 }
 
 /* ============================================================
@@ -16645,7 +16943,7 @@ async function runCloudBackup(opts) {
   const seq = cloudSaveSeq;
   // Record what is actually sent: the saved copy's own fingerprint, or — when
   // re-encrypting — the state as it stands before that starts.
-  const fp = fromSave ? lastVaultFp : cloudFingerprint(state);
+  const fp = fromSave ? lastVaultFp : vaultFingerprint();
   try {
     // The copy already encrypted by the last save: nothing to re-encrypt, so a
     // close-time upload starts at once, within the event that announced it.
@@ -17345,9 +17643,15 @@ function openRecoverySetupModal(opts = {}) {
     }
     await withBusy(e.currentTarget, 'Securing…', async () => {
       await ensureDek();
-      currentWrappers = (currentWrappers || []).filter((w) => w.type !== 'recovery');
-      currentWrappers.push(await wrapDek('recovery', normaliseRecoveryPhrase(phrase), currentDek));
-      await saveState();
+      const door = await wrapDek('recovery', normaliseRecoveryPhrase(phrase), currentDek);
+      const before = currentWrappers;
+      currentWrappers = (currentWrappers || []).filter((w) => w.type !== 'recovery').concat([door]);
+      if (!(await saveState())) {
+        // Never leave someone holding 12 words that open nothing.
+        currentWrappers = before;
+        err.textContent = 'Your recovery phrase was NOT saved: Simpl couldn\'t save just now. Reload and set it up again.';
+        return;
+      }
       try { localStorage.removeItem(RECOVERY_PROMPT_STORE); } catch (e2) {}
       closeModal();
       toast('Recovery phrase saved');
@@ -17467,7 +17771,11 @@ function maybePromptRecoverySetup() {
 
 // What the lock screen is showing. The form only ever creates a vault in
 // 'create' mode — never from the unlock screen, whatever storage says.
-let lockMode = 'create';   // 'create' | 'unlock' | 'unreadable'
+// 'booting' until the start-up storage check has run: the form is on screen
+// from the first paint, and must do nothing until the app knows whether this
+// device has a vault.
+let lockMode = 'booting';   // 'booting' | 'create' | 'unlock' | 'unreadable'
+const LOCK_STARTING_MSG = 'Simpl is still starting. Give it a moment and try again.';
 const VAULT_UNREADABLE_MSG = 'Simpl couldn\'t open your saved data just now. It is still there — close Simpl completely (on a phone, swipe it away) and open it again.';
 
 async function showLockFormForVault() {
@@ -18060,6 +18368,13 @@ document.getElementById('lock-form').addEventListener('submit', async (e) => {
   const pwd2 = document.getElementById('lock-pwd-2').value;
   const err = document.getElementById('lock-err');
   err.textContent = '';
+  if (lockMode === 'booting' || vaultBackend === 'pending') { err.textContent = LOCK_STARTING_MSG; return; }
+  if (lockBusy) return;   // a second Enter while the first is still deriving the key
+  lockBusy = true;
+  try { await submitLockForm(pwd, pwd2, err); } finally { lockBusy = false; }
+});
+let lockBusy = false;
+async function submitLockForm(pwd, pwd2, err) {
   let blob;
   try { blob = await vaultGet(); } catch (e2) { err.textContent = VAULT_UNREADABLE_MSG; return; }
   if (Date.now() < unlockLockedUntil) {
@@ -18087,24 +18402,11 @@ document.getElementById('lock-form').addEventListener('submit', async (e) => {
     // New vault → set up recovery straight away, while they're in setup mode.
     setTimeout(() => openRecoverySetupModal(), 350);
   } else {
-    try {
-      // Accepts the master password (v2 or v3 vaults). openVaultBlob returns
-      // null rather than throwing when the credential doesn't fit.
-      const opened = await openVaultBlob(blob, pwd);
-      if (!opened) throw new Error('wrong password');
-      state = opened.data;
-      currentDek = opened.rawDek;            // null for legacy → upgraded on first save
-      currentWrappers = opened.wrappers || [];
-      migrateState();
-      installEntityAccessors();
-      currentPassword = pwd;
-      unlockFails = 0;
-      unlockLockedUntil = 0;
-      await saveState();                      // performs the v2 → v3 upgrade
-      await enterApp();
-      fetchFxRates();
-      offerToSavePassword(pwd, { once: true });
-    } catch (e) {
+    // Accepts the master password (v2 or v3 vaults). openVaultBlob returns
+    // null rather than throwing when the credential doesn't fit.
+    let opened = null;
+    try { opened = await openVaultBlob(blob, pwd); } catch (e) { noteQuietError('opening the vault', e); }
+    if (!opened) {
       unlockFails++;
       if (unlockFails >= 3) {
         const waitSec = Math.min(2 ** (unlockFails - 3) * 5, 60);
@@ -18113,9 +18415,36 @@ document.getElementById('lock-form').addEventListener('submit', async (e) => {
       } else {
         err.textContent = 'Wrong password.';
       }
+      return;
+    }
+    /* The password was right. Anything that goes wrong from here is Simpl's
+       fault, and must say so: one try/catch used to cover all of it and
+       answer "Wrong password", one click from "Reset vault" (code review,
+       13 Nov 2026). */
+    unlockFails = 0;
+    unlockLockedUntil = 0;
+    try {
+      state = opened.data;
+      currentDek = opened.rawDek;            // null for legacy → upgraded on first save
+      currentWrappers = opened.wrappers || [];
+      migrateState();
+      installEntityAccessors();
+      currentPassword = pwd;
+      await saveState();                      // performs the v2 → v3 upgrade
+      await enterApp();
+      fetchFxRates();
+      offerToSavePassword(pwd, { once: true });
+    } catch (e) {
+      const where = document.getElementById('app').classList.contains('unlocked') ? 'after unlock' : 'unlock';
+      try { recordError('error', where, e && e.message, e && e.stack); } catch (e2) { /* the log is best-effort */ }
+      if (where === 'after unlock') { noticeError(e && e.message, e && e.stack, 'unlock'); return; }
+      // Still on the lock screen: drop the key and the half-opened data.
+      state = null; currentPassword = null; currentDek = null; currentWrappers = [];
+      err.textContent = UNLOCK_FAILED_MSG;
     }
   }
-});
+}
+const UNLOCK_FAILED_MSG = 'That password is right, but Simpl hit a problem opening your data. Nothing has been changed or lost. Reload the page and try again. If it keeps happening, email support@simpl.money and don\'t reset the vault.';
 
 async function enterApp() {
   reportMigrationArrival();   // no-op unless this is the new home, first time
@@ -18964,13 +19293,28 @@ function buyUrl() { return HOSTED_CHECKOUT_URL ? hostedCheckoutUrl(foundingOffer
 
 // Every buy button carries data-buy. With hosted checkout, it goes there in
 // this tab (Paddle brings the buyer back here), after reading the offer.
+// Buying paused ("checkoutPaused": true in the site's founding.json, set while
+// Paddle reviews the seller account, 2 Nov 2026): say so here instead of
+// sending the buyer to Paddle's "Seller is not active" page. Read afresh on
+// every click, so pausing and reopening never need an app release.
 document.addEventListener('click', (e) => {
   const el = e.target && e.target.closest ? e.target.closest('[data-buy]') : null;
   if (!el || !HOSTED_CHECKOUT_URL) return;
   e.preventDefault();
   el.setAttribute('aria-busy', 'true');
-  loadFoundingOffer().then((offer) => { location.href = hostedCheckoutUrl(offer); });
+  foundingOffer = null;
+  loadFoundingOffer().then((offer) => {
+    el.removeAttribute('aria-busy');
+    if (offer && offer.checkoutPaused) { showBuyingPaused(); return; }
+    location.href = hostedCheckoutUrl(offer);
+  });
 }, true);
+function showBuyingPaused() {
+  showModal(`<div class="modal-overlay" id="modal-overlay"><div class="modal" style="max-width:460px;">
+    <div class="modal-head"><div class="ttl">Buying reopens in a few days</div><span class="modal-close" data-close>&times;</span></div>
+    <div class="modal-body"><div class="text-sm text-mid" style="line-height:1.6;">You can't buy a licence for the next few days while we finish some checks with our payment provider. Nothing changes for you in the meantime: everything you've made stays open, and your backup keeps running. The price you'd pay will be waiting when buying reopens.</div></div>
+    <div class="modal-foot"><button class="btn btn-primary" data-close>OK</button></div></div></div>`);
+}
 
 /* Back from Paddle (?purchased=1): the licence is issued by the purchase
    webhook within seconds; with backup on, the app fetches it (and
