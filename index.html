@@ -3336,6 +3336,13 @@ function passkeyCancelled(e) {
    timer, documents, backup, security, feedback, export, terms, refer. (Checked by .claude/test-changelog.js.) */
 const CHANGELOG = [
   {
+    version: '1.45.10.0', date: '2026-12-03', items: [
+      { title: 'Stage payments: link invoices to one job',
+        text: 'If you bill a job in stages and made a later stage with Duplicate, Simpl did not know the invoices belonged together, so the last one kept starting at the wrong percentage. Open any of them: under the part-invoice buttons, “Link to that job” joins it to the others, and Simpl then knows what is left (40% + 40% leaves 20%). Duplicate now asks whether the copy is the next part of the same job or a new job.',
+        link: { label: 'Open Documents', to: 'documents' } },
+    ],
+  },
+  {
     version: '1.45.9.0', date: '2026-12-02', items: [
       { title: 'Imported past invoices keep the total you checked', important: true,
         text: 'Past invoices imported from PDF or a spreadsheet are now saved at exactly the total you saw before importing. Until now they could be saved at the subtotal instead, or wrongly when amounts were written like 10000,50. The PDF review has a new “Incl. VAT” tick. If you imported past invoices before this update, compare a few against the originals, and delete and re-import any that are out.',
@@ -3795,7 +3802,7 @@ const FNB_ACCOUNT_REF = ''; // optionally set per-user later
 
 
 const STORAGE_KEY = 'seed-encrypted-v1';
-const APP_VERSION = '1.45.9.0';       // MAJOR.MINOR.PATCH.BUILD — build=tiny tweak, patch=small feature, minor=notable feature, major=big/breaking. Bump version.json to match.
+const APP_VERSION = '1.45.10.0';       // MAJOR.MINOR.PATCH.BUILD — build=tiny tweak, patch=small feature, minor=notable feature, major=big/breaking. Bump version.json to match.
 const VERSION_URL = './version.json'; // checked on load to notify of updates
 
 /* ============================================================
@@ -5026,16 +5033,126 @@ function docNumberTaken(d) {
 function billingGroupOthers(d) {
   return billingGroupMembers(d).filter((m) => m.id !== d.id);
 }
+/* Jobs this invoice could belong to: other invoices for the same client, in
+   the same currency, that bill a job in parts and haven't billed all of it.
+   One entry per job. (A user, 2 Dec 2026: 40%, then a Duplicate at 40%, then
+   the last part "keeps defaulting to 60%" — Simpl counted only one of the two
+   40% invoices, because a duplicate is a separate invoice and nothing could
+   link it to the job afterwards.) */
+function openJobsFor(d) {
+  if (!d || d.type !== 'invoice' || !d.clientId) return [];
+  const seen = new Set();
+  const jobs = [];
+  for (const x of (state.documents || [])) {
+    if (x.type !== 'invoice' || x.id === d.id || x.clientId !== d.clientId || x.currency !== d.currency) continue;
+    if (d.billingGroupId && x.billingGroupId === d.billingGroupId) continue;   // already the same job
+    const key = x.billingGroupId || x.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const members = billingGroupMembers(x).filter((m) => m.id !== d.id)
+      .sort((p, q) => (p.date || '').localeCompare(q.date || '') || Number(p.number) - Number(q.number));
+    if (!members.some((m) => Number(m.depositPct) > 0)) continue;              // an ordinary full invoice isn't a job in parts
+    const billedPct = round2(members.reduce((sum, m) => sum + portionPctOf(m), 0));
+    const remainingPct = Math.max(0, round2(100 - billedPct));
+    if (remainingPct <= 0) continue;
+    jobs.push({ key, members, billedPct, remainingPct, total: calcTotals(members[0]).total });
+  }
+  return jobs.sort((p, q) => (q.members[q.members.length - 1].date || '').localeCompare(p.members[p.members.length - 1].date || ''));
+}
+function jobNames(members) {
+  return members.map((m) => `${docNumber(m)} (${portionPctOf(m)}%)`).join(', ');
+}
+/* What linking this invoice to that job would mean. A draft takes what fits
+   ("Full" becomes "the rest of the job"); an invoice already sent is never
+   changed, so it can be linked only if its percentage fits as it stands. */
+function joinJobPlan(d, job) {
+  const mine = d.billingGroupId ? billingGroupOthers(d) : [];
+  const room = Math.max(0, round2(100 - job.billedPct - mine.reduce((sum, m) => sum + portionPctOf(m), 0)));
+  const pct = Number(d.depositPct) || 0;
+  if (d.status !== 'draft') {
+    if (!(pct > 0)) return { ok: false, why: 'This invoice has already gone out for the full amount, so it can\'t be one part of a job.' };
+    if (pct > room) return { ok: false, why: `Together these invoices would bill more than 100% of the job: this one bills ${pct}% and ${room}% is left.` };
+    return { ok: true, pct, room };
+  }
+  if (room <= 0) return { ok: false, why: 'Those invoices already bill all of the job between them.' };
+  return { ok: true, pct: pct > 0 ? Math.min(pct, room) : room, room };
+}
+// Link them: one billing group for this invoice, the invoices already with
+// it, and the job chosen. `d` is the invoice being edited.
+function joinJob(d, job) {
+  const plan = joinJobPlan(d, job);
+  if (!plan.ok) return plan;
+  const mine = d.billingGroupId ? billingGroupOthers(d) : [];
+  const gid = (mine.length && d.billingGroupId) || job.members[0].billingGroupId || uid('bg-');
+  for (const m of job.members) m.billingGroupId = gid;
+  d.billingGroupId = gid;
+  if (d.status === 'draft') {
+    d.depositPct = plan.pct;
+    if (plan.pct >= plan.room) d.portionLabel = 'Balance';   // it bills what was left
+  }
+  const saved = (state.documents || []).find((x) => x.id === d.id);
+  if (saved && saved !== d) { saved.billingGroupId = gid; saved.depositPct = d.depositPct; saved.portionLabel = d.portionLabel; }
+  return plan;
+}
+function joinJobOfferHtml(d) {
+  if (d.status !== 'draft' && !(Number(d.depositPct) > 0)) return '';
+  const jobs = openJobsFor(d).filter((j) => joinJobPlan(d, j).ok);
+  if (!jobs.length) return '';
+  const what = jobs.length === 1
+    ? `${escapeHtml(jobNames(jobs[0].members))} for this client ${jobs[0].members.length === 1 ? 'is a part invoice' : 'are part invoices'} with ${jobs[0].remainingPct}% still to invoice.`
+    : 'This client has other jobs that are only part-invoiced.';
+  return `<div class="text-sm text-muted" style="margin-top:8px;">${what} Is this invoice for the same job?<br><button type="button" class="btn btn-sm" id="ed-join-group" style="margin-top:8px;">Link to that job</button></div>`;
+}
 function billingGroupNoteHtml(d) {
   const others = d.billingGroupId ? billingGroupOthers(d) : [];
-  if (!others.length) return '';
-  const names = others.map((m) => `${docNumber(m)} (${portionPctOf(m)}%)`).join(', ');
+  if (!others.length) return joinJobOfferHtml(d);
+  const names = jobNames(others);
   const room = depositRoom(d);
   const out = `<button type="button" class="btn btn-sm" id="ed-leave-group" style="margin-top:8px;">This is a different job</button>`;
   if (room <= 0) {
     return `<div class="phrase-warn" style="margin:10px 0 0;">This invoice is linked to the same job as ${escapeHtml(names)}, which already ${others.length === 1 ? 'bills' : 'bill'} all of it, so no percentage can be set here. If this invoice is for a different job (a copy of an earlier invoice, for example), separate it and choose any percentage.<br>${out}</div>`;
   }
-  return `<div class="text-sm text-muted" style="margin-top:8px;">Same job as ${escapeHtml(names)}: this invoice can bill up to ${room}% of it${groupRemainingPct(d) > 0 ? `, and ${groupRemainingPct(d)}% is still to invoice` : ' (the job is then fully invoiced)'}. <span style="white-space:nowrap;">Not the same job?</span><br>${out}</div>`;
+  return `<div class="text-sm text-muted" style="margin-top:8px;">Same job as ${escapeHtml(names)}: this invoice can bill up to ${room}% of it${groupRemainingPct(d) > 0 ? `, and ${groupRemainingPct(d)}% is still to invoice` : ' (the job is then fully invoiced)'}. <span style="white-space:nowrap;">Not the same job?</span><br>${out}</div>${joinJobOfferHtml(d)}`;
+}
+/* The picker behind "Link to that job": one row per job, with what linking
+   would do to this invoice. */
+function openJoinJobModal() {
+  const d = editingDoc;
+  if (!d) return;
+  const jobs = openJobsFor(d).filter((j) => joinJobPlan(d, j).ok);
+  if (!jobs.length) { toast('There is no part-invoiced job for this client to link to'); return; }
+  const mineTotal = calcTotals(d).total;
+  const rows = jobs.map((j, i) => {
+    const plan = joinJobPlan(d, j);
+    const first = j.members[0];
+    const differs = Math.abs(j.total - mineTotal) > 0.005;
+    const becomes = d.status === 'draft' && plan.pct !== (Number(d.depositPct) || 0)
+      ? `This invoice will bill ${plan.pct}%${plan.pct >= plan.room ? ', the rest of the job' : ''}.`
+      : `This invoice stays at ${plan.pct}%${plan.room - plan.pct > 0 ? `, leaving ${round2(plan.room - plan.pct)}% still to invoice` : ': the job is then fully invoiced'}.`;
+    return `<button type="button" class="btn" data-join-job="${i}" style="display:block;width:100%;height:auto;text-align:left;white-space:normal;padding:12px 14px;margin-bottom:8px;">
+      <strong>${escapeHtml(jobNames(j.members))}</strong>${first.projectTitle ? ' · ' + escapeHtml(first.projectTitle) : ''}
+      <div class="text-sm text-mid" style="margin-top:4px;font-weight:400;">Job total ${fmtMoney(j.total, first.currency)} · ${j.billedPct}% invoiced so far. ${becomes}</div>
+      ${differs ? `<div class="text-sm" style="margin-top:4px;font-weight:400;color:var(--c-coral);">This invoice's total is ${fmtMoney(mineTotal, d.currency)}, not ${fmtMoney(j.total, first.currency)}. Parts of one job should have the same line items.</div>` : ''}
+    </button>`;
+  }).join('');
+  showModal(`<div class="modal-overlay" id="modal-overlay"><div class="modal" style="max-width:520px;">
+    <div class="modal-head"><div class="ttl">Which job is this invoice part of?</div><span class="modal-close" data-close>×</span></div>
+    <div class="modal-body">
+      <div class="text-sm text-mid" style="line-height:1.6;margin-bottom:14px;">Linking tells Simpl these invoices bill the same job, so it knows how much is left to invoice. Nothing on the invoices already sent is changed.</div>
+      ${rows}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Cancel</button></div></div></div>`);
+  document.querySelectorAll('[data-join-job]').forEach((el) => el.addEventListener('click', () => {
+    const job = jobs[+el.dataset.joinJob];
+    const res = joinJob(editingDoc, job);
+    closeModal();
+    if (!res.ok) { toast(res.why, 6000); return; }
+    depositCustomFor = null;
+    renderDocEditor();
+    scheduleAutoSave();
+    const left = round2(res.room - res.pct);
+    toast(`Linked to ${jobNames(job.members)}. This invoice bills ${res.pct}%${left > 0 ? `, and ${left}% is still to invoice` : ': the job is fully invoiced'}.`, 6000);
+  }));
 }
 function depositIsCustom(d) {
   return depositCustomFor === d.id || (Number(d.depositPct) > 0 && !DEPOSIT_PRESETS.includes(Number(d.depositPct)));
@@ -12737,6 +12854,8 @@ function bindEditorEvents() {
       scheduleAutoSave();
     });
   });
+  const join = host.querySelector('#ed-join-group');
+  if (join) join.addEventListener('click', openJoinJobModal);
   // Out of a job it doesn't belong to: from here on it is an invoice of its own.
   const leave = host.querySelector('#ed-leave-group');
   if (leave) leave.addEventListener('click', () => {
@@ -13177,10 +13296,7 @@ function openDocPreview(docId) {
   const $ = (id) => document.getElementById(id);
   $('prev-edit').addEventListener('click', () => { closeModal(); openDocEditor(d.id); });
   $('prev-clone').addEventListener('click', async () => {
-    const clone = await cloneDocument(d.id);
-    if (!clone) return;
-    closeModal();
-    openDocEditor(clone.id);
+    duplicateDocument(d.id);
   });
   if ($('prev-mark-paid')) $('prev-mark-paid').addEventListener('click', () => openMarkPaidModal(d.id));
   if ($('prev-convert')) $('prev-convert').addEventListener('click', async () => {
@@ -13423,6 +13539,33 @@ async function markDocAsSent(docId) {
   await saveState();
   render();
   toast(`${docNumber(d)} marked as sent`);
+}
+
+/* Duplicate, from the list and the preview. For a part invoice whose job isn't
+   fully invoiced the copy could be either of two things, and guessing was wrong
+   both ways: until v1.45.9 the copy silently stayed in the job (a copy for a new
+   job then had no percentage left), after it the copy was always a new job (a
+   copy meant as the next stage payment wasn't counted). So it asks. */
+function duplicateDocument(docId) {
+  const d = state.documents.find((x) => x.id === docId);
+  if (!d) return;
+  const open = (c) => { if (c) { closeModal(); render(); openDocEditor(c.id); } };
+  if (!(d.type === 'invoice' && canInvoiceBalance(d))) { cloneDocument(docId).then(open); return; }
+  if (!ensureCanCreate()) return;
+  const left = groupRemainingPct(d);
+  const others = billingGroupMembers(d);
+  const choice = (id, title, text) => `<button type="button" class="btn" id="${id}" style="display:block;width:100%;height:auto;text-align:left;white-space:normal;padding:12px 14px;margin-bottom:8px;">
+    <strong>${title}</strong><div class="text-sm text-mid" style="margin-top:4px;font-weight:400;">${text}</div></button>`;
+  showModal(`<div class="modal-overlay" id="modal-overlay"><div class="modal" style="max-width:500px;">
+    <div class="modal-head"><div class="ttl">What is the copy for?</div><span class="modal-close" data-close>×</span></div>
+    <div class="modal-body">
+      <div class="text-sm text-mid" style="line-height:1.6;margin-bottom:14px;">${escapeHtml(jobNames(others))} ${others.length === 1 ? 'bills' : 'bill'} part of a job, and ${left}% of it is still to invoice.</div>
+      ${choice('dup-next', 'The next part of this job', `The new invoice starts at the remaining ${left}%. Lower the percentage for a stage payment, and Simpl keeps track of what is left.`)}
+      ${choice('dup-new', 'A new job', `A separate invoice with the same line items, at ${portionPctOf(d)}%. It doesn't count towards this job.`)}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Cancel</button></div></div></div>`);
+  document.getElementById('dup-next').addEventListener('click', () => { closeModal(); createBalanceInvoice(docId); });
+  document.getElementById('dup-new').addEventListener('click', () => { closeModal(); cloneDocument(docId).then(open); });
 }
 
 /* Create the balance (or next part) invoice for a deposit/part invoice. The
@@ -14891,7 +15034,7 @@ function bindViewEvents() {
       else if (action === 'markpaid') openMarkPaidModal(id);
       else if (action === 'marksent') markDocAsSent(id);
       else if (action === 'convert') convertQuoteToInvoice(id);
-      else if (action === 'clone') cloneDocument(id).then((c) => { if (c) { render(); openDocEditor(c.id); } });
+      else if (action === 'clone') duplicateDocument(id);
       else if (action === 'remind') { const d = state.documents.find((x) => x.id === id); if (d) composeReminderEmail(d); }
       else if (action === 'accept') setQuoteStatus(id, 'accepted');
       else if (action === 'decline') setQuoteStatus(id, 'declined');
